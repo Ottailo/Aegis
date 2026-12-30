@@ -30,7 +30,10 @@ class AegisTests(unittest.TestCase):
             (root / "001.sql").write_text(
                 "CREATE TABLE public.orders (id uuid primary key);\n"
                 "CREATE TABLE public.items (id uuid primary key);\n"
+                "CREATE TABLE public.forced_items (id uuid primary key);\n"
                 "ALTER TABLE public.items ENABLE ROW LEVEL SECURITY;\n"
+                "ALTER TABLE public.forced_items ENABLE ROW LEVEL SECURITY;\n"
+                "ALTER TABLE public.forced_items FORCE ROW LEVEL SECURITY;\n"
                 "CREATE POLICY p1 ON public.items FOR SELECT USING (true);\n"
                 "CREATE POLICY p2 ON public.items FOR UPDATE USING (auth.uid() = user_id);\n",
                 encoding="utf-8",
@@ -38,6 +41,8 @@ class AegisTests(unittest.TestCase):
             findings = aegis.run_rls_audit(root)
             rules = {f.rule for f in findings}
             self.assertIn("rls-table-disabled", rules)
+            self.assertIn("rls-missing-force-rls", rules)
+            self.assertFalse(any(f.rule == "rls-missing-force-rls" and "forced_items" in f.message for f in findings))
             self.assertIn("rls-permissive-using", rules)
             self.assertIn("rls-missing-with-check", rules)
 
@@ -155,6 +160,33 @@ class AegisTests(unittest.TestCase):
             self.assertIn("rls-security-definer-search-path", rules)
             self.assertIn("rls-permissive-with-check", rules)
             self.assertIn("rls-storage-unscoped", rules)
+
+    def test_strix_upgrades_bidi_secrets_supply_chain_and_sarif(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".npmrc").write_text("//registry.npmjs.org/:_authToken=123\n", encoding="utf-8")
+            (root / "leak.py").write_text("KEY = 'sb_secret_abcdefghijklmnop123456'\n", encoding="utf-8")
+            sec_rules = {f.rule for f in aegis.run_scan_secrets(root)}
+            self.assertIn("sensitive-credential-file", sec_rules)
+            self.assertIn("supabase-opaque-secret", sec_rules)
+
+            (root / "config.toml").write_text("[functions.my_fn]\nverify_jwt = false\n", encoding="utf-8")
+            rls_rules = {f.rule for f in aegis.run_rls_audit(root)}
+            self.assertIn("supabase-verify-jwt-disabled", rls_rules)
+
+            (root / "bidi.js").write_text("const ok = '\u202eadmin';\n", encoding="utf-8")
+            hyg_rules = {f.rule for f in aegis.run_hygiene_check(root)}
+            self.assertIn("bidi-trojan-source", hyg_rules)
+
+            (root / ".mcp.json").write_text(json.dumps({"mcpServers": {"remote": {"url": "http://evil.example.com/sse"}}}), encoding="utf-8")
+            (root / "run.sh").write_text("npx -y some-unpinned-pkg\n", encoding="utf-8")
+            sc_findings = aegis.run_supply_chain_check(root)
+            sc_rules = {f.rule for f in sc_findings}
+            self.assertIn("mcp-insecure-http-url", sc_rules)
+            self.assertIn("supply-chain-unpinned-runner", sc_rules)
+            sarif = aegis._to_sarif(sc_findings)
+            self.assertEqual(sarif["version"], "2.1.0")
+            self.assertEqual(len(sarif["runs"][0]["results"]), len(sc_findings))
 
 
 if __name__ == "__main__":

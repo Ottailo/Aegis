@@ -58,6 +58,14 @@
       "mechanisms": [
         "zero-placeholder and verification-before-completion hygiene checks"
       ]
+    },
+    {
+      "repo": "strix",
+      "sha": "1435efc26a73d0fcf7f8f2e572c610980716d71d",
+      "license": "Apache-2.0",
+      "mechanisms": [
+        "bidi/invisible unicode spoofing, supply-chain npx/MCP pinning, obfuscated SSRF URLs, sensitive credential files, sb_secret_, and SARIF 2.1.0"
+      ]
     }
   ]
 }

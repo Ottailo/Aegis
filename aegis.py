@@ -39,6 +39,7 @@ SECRET_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ("critical", "github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b")),
     ("critical", "gitlab-token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
     ("critical", "slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
+    ("critical", "supabase-opaque-secret", re.compile(r"\bsb_secret_[A-Za-z0-9_-]{20,}\b")),
     ("high", "google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("critical", "private-key-block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
     ("critical", "db-url-credentials", re.compile(r"\b(?:postgres|postgresql|mysql|mongodb|redis)://[^:\s'\"]+:[^@\s'\"]+@[^\s'\"]+")),
@@ -54,11 +55,15 @@ _FIXME_WORD = "FIX" + "ME"
 _PLACEHOLDER_WORD = "PLACE" + "HOLDER"
 _EM_DASH = "\u2014"
 
+SENSITIVE_FILENAMES = {".npmrc", ".pypirc", ".netrc", ".git-credentials", "service-account.json"}
+SENSITIVE_FILE_EXTS = {".p12", ".pfx", ".jks"}
+
 HYGIENE_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ("medium", "todo-marker", re.compile(rf"\b(?:{_TODO_WORD}|{_FIXME_WORD}|{_PLACEHOLDER_WORD})\b")),
     ("low", "em-dash-in-code", re.compile(_EM_DASH)),
     ("high", "dangerous-eval", re.compile(r"\b(?:eval|exec)\s*\(|new\s+Function\s*\(")),
     ("high", "unsafe-dom-html", re.compile(r"\.innerHTML\s*=|dangerouslySetInnerHTML")),
+    ("critical", "bidi-trojan-source", re.compile(r"[\u202a-\u202e\u2066-\u2069\u200b-\u200f\u2060-\u2065]")),
 ]
 
 
@@ -106,6 +111,17 @@ def run_scan_secrets(target: Path) -> list[Finding]:
     for file_path in iter_files(target):
         if _is_example_env(file_path):
             continue
+        if file_path.name.lower() in SENSITIVE_FILENAMES or file_path.suffix.lower() in SENSITIVE_FILE_EXTS:
+            findings.append(
+                Finding(
+                    rule="sensitive-credential-file",
+                    severity="high",
+                    file=str(file_path),
+                    line=1,
+                    message=f"Sensitive credential/keystore file present ({file_path.name})",
+                )
+            )
+            continue
         for lineno, line in enumerate(_read_lines(file_path), start=1):
             lower = line.lower()
             if "aegis:ignore" in lower:
@@ -133,9 +149,11 @@ def run_rls_audit(target: Path) -> list[Finding]:
     findings: list[Finding] = []
     created_tables: list[tuple[str, str, int]] = []
     rls_enabled_tables: set[str] = set()
+    rls_forced_tables: set[str] = set()
 
     create_re = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)", re.IGNORECASE)
     enable_re = re.compile(r"ALTER\s+TABLE\s+(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY", re.IGNORECASE)
+    force_re = re.compile(r"ALTER\s+TABLE\s+(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+FORCE\s+ROW\s+LEVEL\s+SECURITY", re.IGNORECASE)
     permissive_re = re.compile(r"USING\s*\(\s*(?:true|auth\.uid\(\)\s+IS\s+NOT\s+NULL)\s*\)", re.IGNORECASE)
     policy_start_re = re.compile(r"CREATE\s+POLICY\b", re.IGNORECASE)
     write_policy_re = re.compile(r"\bFOR\s+(?:INSERT|UPDATE)\b", re.IGNORECASE)
@@ -146,6 +164,8 @@ def run_rls_audit(target: Path) -> list[Finding]:
         full_text = "\n".join(lines)
         for m in enable_re.finditer(full_text):
             rls_enabled_tables.add(m.group(1).lower())
+        for m in force_re.finditer(full_text):
+            rls_forced_tables.add(m.group(1).lower())
 
         for lineno, line in enumerate(lines, start=1):
             for m in create_re.finditer(line):
@@ -234,6 +254,30 @@ def run_rls_audit(target: Path) -> list[Finding]:
                     message=f"Table '{table_name}' created without ENABLE ROW LEVEL SECURITY",
                 )
             )
+        elif table_name not in rls_forced_tables:
+            findings.append(
+                Finding(
+                    rule="rls-missing-force-rls",
+                    severity="medium",
+                    file=fpath,
+                    line=lineno,
+                    message=f"Table '{table_name}' enables RLS without FORCE ROW LEVEL SECURITY",
+                )
+            )
+
+    for cfg_path in iter_files(target, {".toml"}):
+        if cfg_path.name.lower() == "config.toml":
+            for lineno, line in enumerate(_read_lines(cfg_path), start=1):
+                if re.search(r"\bverify_jwt\s*=\s*false\b", line, re.IGNORECASE):
+                    findings.append(
+                        Finding(
+                            rule="supabase-verify-jwt-disabled",
+                            severity="high",
+                            file=str(cfg_path),
+                            line=lineno,
+                            message="Supabase Edge Function has verify_jwt = false",
+                        )
+                    )
     return findings
 
 
@@ -299,6 +343,7 @@ def run_egress_check(target: Path) -> list[Finding]:
     )
     static_url_re = re.compile(r"""^\s*['"]https?://[^'"${}]+['"]\s*(?:,|$)""")
     metadata_re = re.compile(r"169\.254\.169\.254|metadata\.google\.internal")
+    obfuscated_url_re = re.compile(r"https?://(?:0x[0-9a-fA-F]+|[^/\s'\"]+:[^/\s'\"]+@)")
     allowlist_hint_re = re.compile(
         r"\b(?:allowlist|whitelist|allowed_hosts|allowed_domains|validate_url|is_allowed_host|ipaddress|ssrf)\b",
         re.IGNORECASE,
@@ -329,6 +374,10 @@ def run_egress_check(target: Path) -> list[Finding]:
             if metadata_re.search(line):
                 findings.append(
                     Finding("egress-cloud-metadata", "critical", str(file_path), lineno, "Cloud metadata endpoint reference (SSRF target)")
+                )
+            if obfuscated_url_re.search(line):
+                findings.append(
+                    Finding("egress-obfuscated-or-cred-url", "high", str(file_path), lineno, "Obfuscated hex IP or embedded credentials in URL")
                 )
 
             http_match = http_call_re.search(line)
@@ -527,8 +576,71 @@ def run_taint_scan(target: Path) -> list[Finding]:
     return findings
 
 
-def _emit(findings: list[Finding], as_json: bool) -> int:
-    if as_json:
+def run_supply_chain_check(target: Path) -> list[Finding]:
+    """Flag unpinned npx/dlx auto-fetch runners and insecure/duplicate MCP server configs."""
+    findings: list[Finding] = []
+    unpinned_npx_re = re.compile(r"\b(?:npx\s+-y|bunx|pnpm\s+dlx|yarn\s+dlx|deno\s+run\s+npm:)\s+(@?[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)?)(?![@\w.-])")
+
+    for file_path in iter_files(target, {".json", ".sh", ".ps1", ".yml", ".yaml", ".mjs", ".js", ".ts", ".py"}):
+        lines = _read_lines(file_path)
+        for lineno, line in enumerate(lines, start=1):
+            if "aegis:ignore" in line.lower():
+                continue
+            m = unpinned_npx_re.search(line)
+            if m:
+                pkg = m.group(1)
+                if "@" not in pkg.lstrip("@"):
+                    findings.append(
+                        Finding("supply-chain-unpinned-runner", "high", str(file_path), lineno, f"Unpinned auto-fetch runner for '{pkg}'; pin exact @version")
+                    )
+
+        if file_path.name.lower() in {".mcp.json", "mcp-servers.json"}:
+            try:
+                data = json.loads("\n".join(lines))
+            except json.JSONDecodeError:
+                continue
+            servers = data.get("mcpServers") if isinstance(data, dict) else None
+            if isinstance(servers, dict):
+                for sname, cfg in servers.items():
+                    if not isinstance(cfg, dict):
+                        continue
+                    url = str(cfg.get("url", ""))
+                    if url.startswith("http://") and not url.startswith(("http://127.0.0.1", "http://localhost")):
+                        findings.append(
+                            Finding("mcp-insecure-http-url", "high", str(file_path), 1, f"MCP server '{sname}' uses non-loopback http:// URL")
+                        )
+    return findings
+
+
+def _to_sarif(findings: list[Finding]) -> dict:
+    level_map = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
+    return {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [{
+            "tool": {"driver": {"name": "Aegis", "version": "1.0.0"}},
+            "results": [
+                {
+                    "ruleId": f.rule,
+                    "level": level_map.get(f.severity, "warning"),
+                    "message": {"text": f.message},
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": Path(f.file).as_posix()},
+                            "region": {"startLine": max(1, f.line)},
+                        }
+                    }],
+                }
+                for f in findings
+            ],
+        }],
+    }
+
+
+def _emit(findings: list[Finding], as_json: bool, as_sarif: bool = False) -> int:
+    if as_sarif:
+        print(json.dumps(_to_sarif(findings), indent=2))
+    elif as_json:
         print(json.dumps({"passed": len(findings) == 0, "count": len(findings), "findings": [asdict(f) for f in findings]}, indent=2))
     else:
         if not findings:
@@ -547,13 +659,15 @@ def build_parser() -> argparse.ArgumentParser:
         ("scan-secrets", "Scan files for hardcoded secrets and client-env leaks"),
         ("rls-audit", "Audit SQL migrations for missing RLS or unsafe policies"),
         ("sql-lint", "Lint SQL migrations for locking and query hazards"),
-        ("hygiene-check", "Check code for placeholders, em-dashes, eval, innerHTML, and secrets"),
+        ("hygiene-check", "Check code for placeholders, em-dashes, bidi spoofing, eval, innerHTML, and secrets"),
         ("egress-check", "Check for unvalidated SSRF URLs, missing allowlists, unsafe shell, and unauthenticated routes"),
         ("taint-scan", "Run Python/JS source-to-sink taint analysis for SQLi, eval, XSS, and shell injection"),
+        ("supply-chain-check", "Check for unpinned npx/dlx runners and insecure MCP server URLs"),
     ]:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("path", nargs="?", default=".", help="Target file or directory (default: .)")
         p.add_argument("--json", action="store_true", help="Output JSON report")
+        p.add_argument("--sarif", action="store_true", help="Output SARIF 2.1.0 JSON report")
     return parser
 
 
@@ -570,9 +684,10 @@ def main(argv: list[str] | None = None) -> int:
         "hygiene-check": run_hygiene_check,
         "egress-check": run_egress_check,
         "taint-scan": run_taint_scan,
+        "supply-chain-check": run_supply_chain_check,
     }
     findings = dispatch[args.command](target)
-    return _emit(findings, args.json)
+    return _emit(findings, args.json, as_sarif=args.sarif)
 
 
 if __name__ == "__main__":

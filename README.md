@@ -9,7 +9,8 @@ Static security, taint, egress, and code hygiene CLI for catching real failure m
 * `taint-scan`: Traces user-controlled inputs to SQL interpolation, `eval`, `exec`, `innerHTML`, `dangerouslySetInnerHTML`, and shell sinks.
 * `rls-audit`: Audits PostgreSQL Row-Level Security policies for missing `WITH CHECK` clauses, unscoped storage rules, and unsafe `SECURITY DEFINER` functions.
 * `sql-lint`: Checks migrations and queries for unindexed filters, `SELECT *`, and destructive statements.
-* `hygiene-check`: Catches unresolved placeholders, em-dashes, and dead stubs.
+* `hygiene-check`: Catches unresolved placeholders, em-dashes, bidi Trojan-Source spoofing, and dead stubs.
+* `supply-chain-check`: Flags unpinned `npx -y` / `dlx` runners and non-loopback `http://` MCP server URLs (supports `--sarif` export).
 
 ## Usage
 
