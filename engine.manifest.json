@@ -1,0 +1,63 @@
+{
+  "name": "Aegis",
+  "version": "1.0.0",
+  "description": "Deterministic static security, RLS, SQL migration, and code-hygiene gate.",
+  "entry": "aegis.py",
+  "runtime": "python",
+  "testCmd": "python -m unittest discover -s tests -p \"test_*.py\"",
+  "personal_use": true,
+  "license": "MIT",
+  "pinnedSources": [
+    {
+      "repo": "vibe-security-skill",
+      "sha": "850938f20f6915e7c3688d85c0a838f7909c87bb",
+      "license": "MIT",
+      "mechanisms": [
+        "secrets-and-env client-prefix leak detection",
+        "Supabase/PostgreSQL RLS missing-enable, USING(true), and WITH CHECK audit"
+      ]
+    },
+    {
+      "repo": "Anthropic-Cybersecurity-Skills",
+      "sha": "80a9124e68d28cf604bf14972b7f9a6691253e73",
+      "license": "Apache-2.0",
+      "mechanisms": [
+        "evidence-bounded finding reporting with file:line and severity"
+      ]
+    },
+    {
+      "repo": "agent-firewall",
+      "sha": "383a87d429da55fccdc2bf4e9b1bec6f34cab9fc",
+      "license": "MIT",
+      "mechanisms": [
+        "secret file & credential pattern blocking rules",
+        "egress host allowlist and unsafe shell execution gating"
+      ]
+    },
+    {
+      "repo": "awarexone-Agentic-Bug-Hunter",
+      "sha": "82f4512ec432765297c36e6b3ef7dc3fe5a58be2",
+      "license": "MIT",
+      "mechanisms": [
+        "source-to-sink taint tracking for SQLi, SSRF, XSS, eval, and shell injection",
+        "unauthenticated API route and cloud metadata SSRF detection"
+      ]
+    },
+    {
+      "repo": "morluto-rea",
+      "sha": "7f9cb69fd57c81e0a491bd173be1fe96072de0ef",
+      "license": "MIT",
+      "mechanisms": [
+        "evidence-bounded static analysis and binary/artifact boundary inspection"
+      ]
+    },
+    {
+      "repo": "superpowers",
+      "sha": "377adc220d6aacf38366ba64dbe34a67c7cc9210",
+      "license": "MIT",
+      "mechanisms": [
+        "zero-placeholder and verification-before-completion hygiene checks"
+      ]
+    }
+  ]
+}
