@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,14 +51,24 @@ class AegisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bad = root / "bad.sql"
-            bad.write_text("CREATE INDEX idx_users_email ON users(email);\nSELECT * FROM users;\n", encoding="utf-8")
+            bad.write_text(
+                "CREATE INDEX idx_users_email ON users(email);\n"
+                "SELECT * FROM users;\n"
+                "ALTER TABLE orders ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users(id);\n",
+                encoding="utf-8",
+            )
             findings = aegis.run_sql_lint(bad)
             rules = {f.rule for f in findings}
             self.assertIn("sql-index-lock", rules)
             self.assertIn("sql-select-star", rules)
+            self.assertIn("sql-constraint-lock", rules)
 
             good = root / "good.sql"
-            good.write_text("CREATE INDEX CONCURRENTLY idx_users_email ON users(email);\n", encoding="utf-8")
+            good.write_text(
+                "CREATE INDEX CONCURRENTLY idx_users_email ON users(email);\n"
+                "ALTER TABLE orders ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID;\n",
+                encoding="utf-8",
+            )
             self.assertEqual(aegis.run_sql_lint(good), [])
 
     def test_hygiene_check_detects_markers_eval_innerhtml_and_emdash(self) -> None:
@@ -187,6 +198,85 @@ class AegisTests(unittest.TestCase):
             sarif = aegis._to_sarif(sc_findings)
             self.assertEqual(sarif["version"], "2.1.0")
             self.assertEqual(len(sarif["runs"][0]["results"]), len(sc_findings))
+
+    def test_no_fallback_check_python_and_js(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bad.py").write_text(
+                "def f():\n"
+                "    try:\n"
+                "        1 / 0\n"
+                "    except ZeroDivisionError:\n"
+                "        pass\n",
+                encoding="utf-8",
+            )
+            (root / "bad.ts").write_text(
+                "try { risky(); } catch (err) { /* ignore */ }\n",
+                encoding="utf-8",
+            )
+            (root / "good.py").write_text(
+                "def g():\n"
+                "    try:\n"
+                "        1 / 0\n"
+                "    except ZeroDivisionError:\n"
+                "        raise\n",
+                encoding="utf-8",
+            )
+            findings = aegis.run_no_fallback_check(root)
+            rules = {f.rule for f in findings}
+            self.assertIn("no-fallback-silent-except", rules)
+            self.assertIn("no-fallback-empty-catch", rules)
+            self.assertEqual(len(findings), 2)
+            self.assertEqual(aegis.main(["no-fallback-check", str(root), "--json"]), 1)
+            self.assertEqual(aegis.main(["no-fallback-check", str(root / "good.py")]), 0)
+
+    def test_dual_sided_allow_passes_for_safe_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "clean.js").write_text(
+                "import DOMPurify from 'dompurify';\n"
+                "export function render(name) {\n"
+                "  el.innerHTML = DOMPurify.sanitize(name);\n"
+                "  db.query('SELECT * FROM users WHERE name = $1', [name]);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "clean.py").write_text(
+                "import subprocess\n"
+                "def handle(q: str):\n"
+                "    cursor.execute('SELECT * FROM users WHERE name = %s', (q,))\n"
+                "    return subprocess.run(['echo', q], shell=False)\n",
+                encoding="utf-8",
+            )
+            (root / "safe.sql").write_text(
+                "CREATE TABLE app.items (id uuid primary key);\n"
+                "ALTER TABLE app.items ENABLE ROW LEVEL SECURITY;\n"
+                "ALTER TABLE app.items FORCE ROW LEVEL SECURITY;\n"
+                "CREATE POLICY p_insert ON app.items FOR INSERT WITH CHECK (auth.uid() = user_id);\n"
+                "CREATE POLICY p_store ON storage.objects FOR INSERT WITH CHECK (auth.uid() = owner);\n"
+                "CREATE OR REPLACE FUNCTION app.admin_op() RETURNS void LANGUAGE plpgsql "
+                "SECURITY DEFINER SET search_path = '' AS $$ BEGIN END; $$;\n",
+                encoding="utf-8",
+            )
+            (root / ".mcp.json").write_text(
+                json.dumps({"mcpServers": {"remote": {"url": "https://api.example.com/sse"}}}),
+                encoding="utf-8",
+            )
+            (root / "run.sh").write_text("npx -y @acme/tool@1.2.3\n", encoding="utf-8")
+
+            self.assertEqual(aegis.run_hygiene_check(root / "clean.js"), [])
+            self.assertEqual(aegis.run_taint_scan(root / "clean.js"), [])
+            self.assertEqual(aegis.run_taint_scan(root / "clean.py"), [])
+            self.assertEqual(aegis.run_rls_audit(root / "safe.sql"), [])
+            self.assertEqual(aegis.run_supply_chain_check(root), [])
+
+    def test_studio_installer_check_json(self) -> None:
+        install_py = Path(__file__).resolve().parents[1] / "setup" / "install.py"
+        proc = subprocess.run([sys.executable, str(install_py), "--check", "--json"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["studio"], "Aegis")
+        self.assertIn("core", payload["profiles"])
 
 
 if __name__ == "__main__":

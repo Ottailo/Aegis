@@ -1,6 +1,8 @@
 {
   "name": "Aegis",
-  "version": "1.0.0",
+  "version": "2.0.0",
+  "studioTier": "audit",
+  "maxSourceFiles": 25,
   "description": "Deterministic static security, RLS, SQL migration, and code-hygiene gate.",
   "entry": "aegis.py",
   "runtime": "python",

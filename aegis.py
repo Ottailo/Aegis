@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 from dataclasses import asdict, dataclass
@@ -23,6 +24,8 @@ SKIP_DIRS = {
     ".next",
     ".turbo",
     "coverage",
+    "vendor",
+    ".openbot-build",
 }
 
 BINARY_EXTS = {
@@ -82,16 +85,23 @@ def iter_files(target: Path, exts: set[str] | None = None) -> Iterable[Path]:
         return
     if not target.exists():
         return
-    for item in sorted(target.rglob("*")):
-        if not item.is_file():
-            continue
-        if any(part in SKIP_DIRS for part in item.parts):
-            continue
-        if item.suffix.lower() in BINARY_EXTS:
-            continue
-        if exts is not None and item.suffix.lower() not in exts:
-            continue
-        yield item
+    for root, dirnames, filenames in os.walk(target):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in SKIP_DIRS
+            and not d.startswith(("dist-", ".venv", "venv"))
+            and d != "site-packages"
+        )
+        root_path = Path(root)
+        for name in sorted(filenames):
+            if name.endswith((".min.js", ".min.css")):
+                continue
+            item = root_path / name
+            if item.suffix.lower() in BINARY_EXTS:
+                continue
+            if exts is not None and item.suffix.lower() not in exts:
+                continue
+            yield item
 
 
 def _read_lines(path: Path) -> list[str]:
@@ -151,9 +161,9 @@ def run_rls_audit(target: Path) -> list[Finding]:
     rls_enabled_tables: set[str] = set()
     rls_forced_tables: set[str] = set()
 
-    create_re = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)", re.IGNORECASE)
-    enable_re = re.compile(r"ALTER\s+TABLE\s+(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY", re.IGNORECASE)
-    force_re = re.compile(r"ALTER\s+TABLE\s+(?:public\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+FORCE\s+ROW\s+LEVEL\s+SECURITY", re.IGNORECASE)
+    create_re = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z_][a-zA-Z0-9_]*)", re.IGNORECASE)
+    enable_re = re.compile(r"ALTER\s+TABLE\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY", re.IGNORECASE)
+    force_re = re.compile(r"ALTER\s+TABLE\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s+FORCE\s+ROW\s+LEVEL\s+SECURITY", re.IGNORECASE)
     permissive_re = re.compile(r"USING\s*\(\s*(?:true|auth\.uid\(\)\s+IS\s+NOT\s+NULL)\s*\)", re.IGNORECASE)
     policy_start_re = re.compile(r"CREATE\s+POLICY\b", re.IGNORECASE)
     write_policy_re = re.compile(r"\bFOR\s+(?:INSERT|UPDATE)\b", re.IGNORECASE)
@@ -329,6 +339,89 @@ def run_hygiene_check(target: Path) -> list[Finding]:
                             message=f"Code hygiene violation ({rule})",
                         )
                     )
+    return findings
+
+
+def _is_silent_python_handler(handler: ast.ExceptHandler) -> bool:
+    """Return True if an except handler silently swallows errors without raising or logging."""
+    if not handler.body:
+        return True
+    if len(handler.body) == 1:
+        stmt = handler.body[0]
+        if isinstance(stmt, ast.Pass):
+            return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is ...:
+            return True
+    return False
+
+
+def _find_empty_js_catches(text: str) -> list[int]:
+    """Return 1-based line numbers of JS/TS catch blocks whose body has only whitespace/comments."""
+    catch_open_re = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{")
+    lines: list[int] = []
+    n = len(text)
+    for m in catch_open_re.finditer(text):
+        i = m.end()
+        while i < n:
+            ch = text[i]
+            if ch.isspace():
+                i += 1
+            elif text.startswith("//", i):
+                nl = text.find("\n", i)
+                i = n if nl == -1 else nl + 1
+            elif text.startswith("/*", i):
+                end_c = text.find("*/", i + 2)
+                if end_c == -1:
+                    break
+                i = end_c + 2
+            elif ch == "}":
+                lines.append(text[: m.start()].count("\n") + 1)
+                break
+            else:
+                break
+    return lines
+
+
+def run_no_fallback_check(target: Path) -> list[Finding]:
+    """Flag silent exception-swallowing and empty catch fallbacks across Python and JS/TS."""
+    findings: list[Finding] = []
+
+    for file_path in iter_files(target, {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}):
+        text = "\n".join(_read_lines(file_path))
+        lines = text.splitlines()
+        if file_path.suffix == ".py":
+            try:
+                tree = ast.parse(text, filename=str(file_path))
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ExceptHandler) and _is_silent_python_handler(node):
+                    line_txt = lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else ""
+                    if "aegis:ignore" in line_txt.lower():
+                        continue
+                    findings.append(
+                        Finding(
+                            rule="no-fallback-silent-except",
+                            severity="high",
+                            file=str(file_path),
+                            line=node.lineno,
+                            message="Silent except handler swallows errors instead of throwing/handling explicitly",
+                        )
+                    )
+        else:
+            for lineno in _find_empty_js_catches(text):
+                line_txt = lines[lineno - 1] if 0 < lineno <= len(lines) else ""
+                if "aegis:ignore" in line_txt.lower():
+                    continue
+                findings.append(
+                    Finding(
+                        rule="no-fallback-empty-catch",
+                        severity="high",
+                        file=str(file_path),
+                        line=lineno,
+                        message="Empty catch block silently swallows errors instead of throwing/handling explicitly",
+                    )
+                )
     return findings
 
 
@@ -579,7 +672,7 @@ def run_taint_scan(target: Path) -> list[Finding]:
 def run_supply_chain_check(target: Path) -> list[Finding]:
     """Flag unpinned npx/dlx auto-fetch runners and insecure/duplicate MCP server configs."""
     findings: list[Finding] = []
-    unpinned_npx_re = re.compile(r"\b(?:npx\s+-y|bunx|pnpm\s+dlx|yarn\s+dlx|deno\s+run\s+npm:)\s+(@?[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)?)(?![@\w.-])")
+    unpinned_npx_re = re.compile(r"\b(?:npx\s+-y|bunx|pnpm\s+dlx|yarn\s+dlx|deno\s+run\s+npm:)\s+(@?[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)?)(?=$|[\s\"'`;|&])")
 
     for file_path in iter_files(target, {".json", ".sh", ".ps1", ".yml", ".yaml", ".mjs", ".js", ".ts", ".py"}):
         lines = _read_lines(file_path)
@@ -663,6 +756,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("egress-check", "Check for unvalidated SSRF URLs, missing allowlists, unsafe shell, and unauthenticated routes"),
         ("taint-scan", "Run Python/JS source-to-sink taint analysis for SQLi, eval, XSS, and shell injection"),
         ("supply-chain-check", "Check for unpinned npx/dlx runners and insecure MCP server URLs"),
+        ("no-fallback-check", "Flag silent except/catch fallbacks that swallow errors instead of failing hard"),
     ]:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("path", nargs="?", default=".", help="Target file or directory (default: .)")
@@ -685,6 +779,7 @@ def main(argv: list[str] | None = None) -> int:
         "egress-check": run_egress_check,
         "taint-scan": run_taint_scan,
         "supply-chain-check": run_supply_chain_check,
+        "no-fallback-check": run_no_fallback_check,
     }
     findings = dispatch[args.command](target)
     return _emit(findings, args.json, as_sarif=args.sarif)
